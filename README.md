@@ -1,3 +1,15 @@
+# Codex Usage Guard
+
+本分支基于 [Token Lens](https://github.com/zh-984/GPTquota) 增加独立的 Windows 插件。按 CC Switch 账号统计本机 Token，查看当前登录账号的官方额度，设置每日预算和分级通知。原版 Token Lens 保留在下方。
+
+**[安装与使用](guard/README.md)** · [插件源码](guard/plugins/usage-guard) · [回归测试](tests/test_guard.py)
+
+完整下载仓库后，解压并运行 `guard\Install-with-alerts.cmd`。根目录的 `install.ps1` 仍用于原版 Token Lens。
+
+<img src="guard/preview.png" width="340" alt="Usage Guard 侧栏示例，使用模拟数据">
+
+---
+
 # GPTquota · Token Lens
 
 **Token Lens 是一个 Windows 版 Codex 侧栏插件。** 打开面板就能看今天用了多少 Token、花了多少美元，还能按聊天查看用量和各模型的费用明细。查看时不用发送聊天消息。

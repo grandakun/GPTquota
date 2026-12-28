@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex Usage Guard</title>
+<style>
+:root{color-scheme:light dark;--paper:#fff;--text:#17231f;--muted:#63716e;--line:#e1e7e5;--soft:#f3f6f5;--green:#06775e;--warn:#ad5a08;--red:#bc4444}
+@media(prefers-color-scheme:dark){:root{--paper:#1c1d1f;--text:#efefef;--muted:#adb5b5;--line:#383b3e;--soft:#282b2c;--green:#54d4ae;--warn:#f0b469;--red:#fc8484}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--text);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:620px;margin:auto;padding:14px 16px 20px}header,.row,nav{display:flex;align-items:center;justify-content:space-between;gap:8px}
+header{margin-bottom:13px}h1,h2,p{margin:0}h1{font-size:16px;letter-spacing:-.4px}h2{font-size:14px}
+button,input,select{font:inherit;color:inherit;background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:6px 9px;min-width:0}
+button,select,summary{cursor:pointer}button:hover,summary:hover{background:var(--soft)}button:disabled{opacity:.5}
+select{width:100%;text-overflow:ellipsis}section,details{border-top:1px solid var(--line);padding:15px 0}section:first-of-type{border:0}
+small,.muted,footer{font-size:12px;color:var(--muted)}#status{font-size:11px}.on{color:var(--green)}.warn,#error{color:var(--warn)}
+#refresh{font-size:19px;line-height:1;padding:4px 6px;border:0}
+nav{background:var(--soft);gap:2px;border-radius:8px;padding:3px}nav button{background:none;border:0;padding:3px 9px;font-size:12px;color:var(--muted);border-radius:6px}
+nav [aria-pressed=true]{background:var(--paper);color:var(--text);box-shadow:0 1px 3px #0001;font-weight:600}
+.meter{margin:12px 0 3px}.track{margin:6px 0;height:7px;background:var(--soft);overflow:hidden;border-radius:5px}
+.fill{height:100%;border-radius:5px;background:var(--green)}.meter b{font-size:15px}
+#total{font-size:clamp(22px,7vw,32px);font-weight:600;letter-spacing:-.8px;line-height:1.4}
+#metrics{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px;background:var(--soft);border-radius:10px;margin:12px 0}
+#metrics b{font-size:15px;display:block;overflow-wrap:anywhere}#models .row{margin-top:7px}#models span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#models b{font-weight:500}#windows:empty{display:none}summary{font-weight:600;padding:3px 0}label{display:block;margin-top:10px}input[type=text],input[type=number]{display:block;width:100%;margin-top:4px}
+input{accent-color:var(--green)}#save{background:var(--green);color:var(--paper);font-weight:600}form .row{margin-top:12px}
+footer{border-top:1px solid var(--line);padding-top:10px}#error:not(:empty),#note:not(:empty){padding-top:8px}
+@media(max-width:325px){main{padding:10px}nav button{padding:3px 5px}.row,header{flex-wrap:wrap}#models .row{flex-wrap:nowrap}}
+</style></head>
+<body><main>
+<header><h1>Usage Guard</h1><div class="row"><span id="status" class="muted">正在连接</span><button id="refresh" title="刷新用量" aria-label="刷新用量">↻</button></div></header>
+<select id="account" aria-label="选择统计账号"><option>读取 CC Switch…</option></select>
+<p id="error" role="alert"></p>
+<div id="data" hidden>
+<section><div class="row"><h2>官方额度</h2><small id="plan"></small></div><div id="windows"></div><p class="muted" id="note"></p></section>
+<section><div class="row"><h2>本机用量</h2><nav><button data-day="1">今天</button><button data-day="7">7 天</button><button data-day="30">30 天</button></nav></div>
+<div style="margin-top:10px"><span id="total"></span> <small>Tokens</small></div>
+<p class="muted" id="requests"></p><div id="metrics"></div><div id="models"></div>
+<p class="muted" id="rebound"></p></section>
+<section><div class="row"><h2>本机每日预算</h2><small>每日 00:00 重置</small></div><div id="budget"></div></section>
+<details id="settings"><summary>预警设置</summary>
+<form id="form">
+<label><input type="checkbox" id="enabled"> 启用此账号的 Windows 提醒</label>
+<label>每日预算（Token，0 表示不设上限）<input id="daily" type="number" min="0" step="1" max="10000000000000" required></label>
+<label>本机预算已用 %<input type="text" id="local"></label>
+<label>官方 5 小时已用 %<input type="text" id="five"></label>
+<label>官方每周已用 %<input type="text" id="week"></label>
+<small>每项最多 5 级，填写 1–100 的整数，用逗号分隔。留空关闭该项。每个周期每级仅提醒一次。</small>
+<div class="row"><span id="result" role="status"></span><button id="save">保存设置</button></div>
+</form></details>
+<footer>本机仅统计 CC Switch 路由中可按配置绑定归属的 Token，含缓存。官方额度涵盖所有设备。<p id="stamp"></p></footer>
+</div></main>
+<script>
+const $=id=>document.getElementById(id), fmt=n=>n.toLocaleString('en-US');
+const txt=(id,s)=>$(id).textContent=s;
+function node(tag,parent,s,cls=''){const e=document.createElement(tag);e.className=cls;e.textContent=s;parent.append(e);return e}
+const time=t=>new Date(t*1000).toLocaleTimeString('zh-CN',{hour12:false});
+let selected='',days=1,seq=0,busy=false,ready=false,dirty=false,shown='';
+const pending=new Map();
+function send(msg){parent.postMessage({jsonrpc:'2.0',...msg},'*')}
+function rpc(method,params){return new Promise((resolve,reject)=>{
+ const id=++seq,timeout=setTimeout(()=>{pending.delete(id);reject(Error())},20000);
+ pending.set(id,m=>{clearTimeout(timeout);if(m.error)reject(Error());else resolve(m.result)});send({id,method,params})
+})}
+window.addEventListener('message',e=>{
+ const m=e.data;if(e.source!==parent||m?.jsonrpc!=='2.0')return;
+ if(m.method==='ui/resource-teardown'){clearInterval(timer);clearInterval(clock);send({id:m.id,result:{}})}
+ else if(!m.method&&pending.has(m.id)){pending.get(m.id)(m);pending.delete(m.id)}
+});
+function meter(root,name,pct,levels,caption){
+ const box=node('div',root,'','meter'), row=node('div',box,'','row');
+ node('span',row,name);const value=node('b',row,'已用 '+Number(pct.toFixed(1))+'%');
+ const bar=node('div',node('div',box,'','track'),'','fill');bar.style.width=Math.min(pct,100)+'%';
+ if(levels.length&&pct>=levels[0]){const c=pct>=levels.at(-1)?'var(--red)':'var(--warn)';bar.style.background=c;value.style.color=c}
+ return node('small',box,caption)
+}
+function tick(){
+ for(const el of document.querySelectorAll('[data-reset]')){
+  const left=Math.ceil(+el.dataset.reset-Date.now()/1000),h=Math.floor(left/3600);
+  el.textContent=left<=0?'等待更新':(h>=24?Math.floor(h/24)+' 天 ':'')+(h%24)+' 小时 '+Math.floor(left%3600/60)+' 分钟后重置';
+ }
+}
+function render(data){
+ const a=data.accounts.find(x=>x.id===data.chosen);
+ txt('status',data.watching?'● 后台监测中':'后台未启动');$('status').className=data.watching?'on':'muted';
+ $('account').replaceChildren(new Option('跟随当前登录账号',''));
+ for(const x of data.accounts)$('account').add(new Option(x.label+(x.active?'  ·  当前登录':''),x.id));
+ $('data').hidden=!a;
+ if(!a){txt('error',data.accounts.length?'该账号绑定已移除，请重新选择。':'未找到 CC Switch 的 Codex 官方账号绑定。');selected='';return}
+ if(!selected)$('account').options[0].textContent=(a.active?'当前 · ':'默认 · ')+a.label;
+ $('account').value=selected;
+ txt('error',data.warning||'');
+ txt('plan',a.active?[a.plan,'所有设备'].filter(Boolean).join(' · '):'仅本机记录');
+ $('windows').replaceChildren();
+ for(const w of a.windows||[]){
+  const title={300:'5 小时',10080:'每周'}[w.mins]||w.mins/60+' 小时';
+  const el=meter($('windows'),title,w.used,w.mins===300?a.rule.five:w.mins===10080?a.rule.week:[],'');
+  el.dataset.reset=w.reset;
+ }
+ tick();
+ txt('note',!a.active?'该账号未在 Codex 登录或无法核对身份，仅显示本机统计。':a.unavailable?'无法核实官方额度，稍后将重试。':!a.windows.length?'当前套餐未返回有效额度窗口。':'');
+ const u=a.usage,[input,hit,write,out]=u.parts;
+ for(const b of document.querySelectorAll('nav button'))b.setAttribute('aria-pressed',+b.dataset.day===days);
+ txt('total',fmt(u.tokens));txt('requests',fmt(u.requests)+' 条用量记录  ·  缓存命中率 '+(hit+write+input?(100*hit/(hit+write+input)).toFixed(1)+'%':'—'));
+ $('metrics').replaceChildren();['新增输入','输出','缓存读取','缓存写入'].forEach((name,i)=>{
+  const item=node('div',$('metrics'),'');node('small',item,name);node('b',item,fmt([input,out,hit,write][i]))
+ });
+ $('models').replaceChildren();
+ for(const [name,n] of u.models){const row=node('div',$('models'),'','row');node('span',row,name);node('b',row,fmt(n))}
+ txt('rebound',a.rebound?'检测到改绑，已排除改绑前的记录。':'');
+ $('budget').replaceChildren();
+ if(a.rule.daily)meter($('budget'),'今天',a.daily*100/a.rule.daily,a.rule.local,fmt(a.daily)+' / '+fmt(a.rule.daily)+' Tokens');
+ else node('small',$('budget'),'未设置 · 可在下方设置每日 Token 上限');
+ const changed=shown!==a.id;
+ if(changed||!dirty){
+  $('enabled').checked=a.rule.enabled;$('daily').value=a.rule.daily;
+  for(const k of ['local','five','week'])$(k).value=a.rule[k].join(', ');
+  if(changed){dirty=false;txt('result','');$('settings').open=false}shown=a.id;
+ }
+ txt('stamp','本机 '+time(data.at)+(a.quotaAt&&!a.unavailable?' · 官方 '+time(a.quotaAt):''));
+}
+async function load(force=false,save=null){
+ if(busy)return;busy=true;
+ const controls=document.querySelectorAll('button,select,input');controls.forEach(e=>e.disabled=true);
+ try{
+  if(!ready){await rpc('ui/initialize',{appInfo:{name:'usage-guard',version:'1.0.0'},appCapabilities:{},protocolVersion:'2026-01-26'});send({method:'ui/notifications/initialized'});ready=true}
+  const args={selected:save?shown:selected,days,force};if(save)args.save=save;
+  const r=await rpc('tools/call',{name:save?'guard_save':'usage_refresh',arguments:args});
+  if(!r?.structuredContent)throw Error();
+  if(save){dirty=false;txt('result','已保存')}
+  render(r.structuredContent);
+ }catch{
+  txt('error',save?'保存失败，请重试。':'读取失败，请检查 CC Switch 与插件连接。');
+  if(!save){$('data').hidden=true;txt('status','未连接')}
+ }finally{busy=false;controls.forEach(e=>e.disabled=false)}
+}
+$('form').oninput=()=>{dirty=true;txt('result','未保存')};
+$('form').onsubmit=e=>{
+ e.preventDefault();const rule={enabled:$('enabled').checked,daily:+$('daily').value};
+ for(const k of ['local','five','week']){
+  const vals=$(k).value.trim();rule[k]=vals?vals.split(/[,，]/).map(Number):[];
+  if(rule[k].length>5||rule[k].some((x,i,a)=>!Number.isInteger(x)||x<1||x>100||i&&x<=a[i-1])){
+   txt('result','请按升序填写 1–100 的整数');$(k).focus();return;
+  }
+ }
+ load(false,rule);
+};
+$('refresh').onclick=()=>load(true);$('account').onchange=e=>{selected=e.target.value;load()};
+for(const b of document.querySelectorAll('nav button'))b.onclick=()=>{days=+b.dataset.day;load()};
+const timer=setInterval(()=>{if(!document.hidden&&!dirty)load()},30000),clock=setInterval(tick,10000);load();
+</script></body></html>

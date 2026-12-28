@@ -1,0 +1,14 @@
+{
+  "name": "usage-guard",
+  "version": "1.0.0",
+  "description": "CC Switch 单账号 Token 统计、Codex 官方额度与 Windows 预算预警",
+  "mcpServers": "./.mcp.json",
+  "requires_local_executor": true,
+  "interface": {
+    "displayName": "Codex Usage Guard",
+    "shortDescription": "查看本机用量，设置账号预警",
+    "category": "Productivity",
+    "brandColor": "#087C66",
+    "capabilities": ["Interactive", "Read", "Write"]
+  }
+}
