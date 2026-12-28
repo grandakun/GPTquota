@@ -36,33 +36,34 @@ footer{border-top:1px solid var(--line);padding-top:10px}#error:not(:empty),#not
 <select id="account" aria-label="选择统计账号"><option>读取 CC Switch…</option></select>
 <p id="error" role="alert"></p>
 <div id="data" hidden>
-<section><div class="row"><h2>官方额度</h2><small id="plan"></small></div><div id="windows"></div><p class="muted" id="note"></p></section>
-<section><div class="row"><h2>本机周份额 · 估算</h2><button id="configure">设置份额</button></div>
+<section><div class="row"><h2>本机额度 · 估算</h2><button id="configure">设置预警</button></div>
 <div id="deviceBox"></div></section>
+<section><div class="row"><h2>官方额度</h2><small id="plan"></small></div><div id="windows"></div><p class="muted" id="note"></p></section>
 <section><div class="row"><h2>本机用量</h2><nav><button data-day="1">今天</button><button data-day="7">7 天</button><button data-day="30">30 天</button></nav></div>
 <div style="margin-top:10px"><span id="total"></span> <small>Tokens</small></div>
 <p class="muted" id="requests"></p><div id="metrics"></div><div id="models"></div>
 <p class="muted" id="rebound"></p></section>
-<section><div class="row"><h2>本机每日预算</h2><small>每日 00:00 重置</small></div><div id="budget"></div></section>
+<section id="tokenBudget"><div class="row"><h2>每日 Token 预算</h2><small>每日 00:00 重置</small></div><div id="budget"></div></section>
 <details id="settings"><summary>预警设置</summary>
 <form id="form">
 <label><input type="checkbox" id="enabled"> 启用此账号的 Windows 提醒</label>
-<label>本机分配比例 %（0 关闭周份额）<input type="number" id="share" min="0" max="100" step="0.01" required></label>
-<label>本机周份额预警 %<input type="text" id="device"></label>
-<small>每台设备只填自己的份额，合计不超过 100%。同一时间多台设备使用会影响估算。</small>
+<label>每周用量预警 %<input type="number" id="share" min="0" max="100" step="0.01" required></label>
+<label>每日用量预警 %<input type="number" id="dayShare" min="0" max="100" step="0.01" required></label>
+<small>两项均按账号完整周额度计算，填 0 关闭。达到上限只提醒，不会中断任务。</small>
+
 <div id="calibration">
 <b id="estimate"></b><p id="sample" class="muted"></p>
 <p class="muted" id="baseline"></p>
 <div class="row"><button type="button" id="begin">重新采样</button><button type="button" id="scan">补扫近 7 天</button></div>
 <small>后台自动采样。重新采样会排除此前记录，期间最好只用这台电脑。补扫仅匹配采样起点之后的本地会话。</small>
 </div>
-<details><summary>每日预算与官方额度提醒</summary>
+<details><summary>其他提醒（可选）</summary><small>以下阈值最多 5 级，用逗号分隔。留空关闭。</small>
 <label>每日预算（Token，0 表示不设上限）<input id="daily" type="number" min="0" step="1" max="10000000000000" required></label>
-<label>本机预算已用 %<input type="text" id="local"></label>
+<label>每日 Token 预算已用 %<input type="text" id="local"></label>
 <label>官方 5 小时已用 %<input type="text" id="five"></label>
 <label>官方每周已用 %<input type="text" id="week"></label>
 </details>
-<small>每项最多 5 级，填写 1–100 的整数，用逗号分隔。留空关闭该项。每个周期每级仅提醒一次。</small>
+
 <div class="row"><span id="result" role="status"></span><button id="save">保存设置</button></div>
 </form></details>
 <footer>本机仅统计 CC Switch 路由中可按配置绑定归属的 Token，含缓存。官方额度涵盖所有设备。<p id="stamp"></p></footer>
@@ -84,9 +85,9 @@ window.addEventListener('message',e=>{
  if(m.method==='ui/resource-teardown'){clearInterval(timer);clearInterval(clock);send({id:m.id,result:{}})}
  else if(!m.method&&pending.has(m.id)){pending.get(m.id)(m);pending.delete(m.id)}
 });
-function meter(root,name,pct,levels,caption){
+function meter(root,name,pct,levels,caption,display){
  const box=node('div',root,'','meter'), row=node('div',box,'','row');
- node('span',row,name);const value=node('b',row,'已用 '+Number(pct.toFixed(1))+'%');
+ node('span',row,name);const value=node('b',row,display||'已用 '+Number(pct.toFixed(1))+'%');
  const bar=node('div',node('div',box,'','track'),'','fill');bar.style.width=Math.min(pct,100)+'%';
  if(levels.length&&pct>=levels[0]){const c=pct>=levels.at(-1)?'var(--red)':'var(--warn)';bar.style.background=c;value.style.color=c}
  return node('small',box,caption)
@@ -117,20 +118,27 @@ function render(data){
  tick();
  const dev=a.device,ref=a.reference||{},box=$('deviceBox');
  box.replaceChildren();
- if(!dev)node('small',box,'暂未核实此账号的官方周窗口，暂停周份额估算。');
+ const limits=[['每日',a.dayDevice,a.rule.dayShare,'零点重置'],['每周',dev,a.rule.share,'官方重置']];
+ if(!dev)node('small',box,'暂未核实此账号的官方周窗口，暂停本机额度估算。');
+ else if(!a.rule.share&&!a.rule.dayShare)node('small',box,'本机日、周上限均未设置');
  else{
-  if(dev.used!=null){
-   meter(box,'分配 '+a.rule.share+'%',dev.used,a.rule.device,'约占账号周额度 '+dev.accountPct.toFixed(2)+'% · 随官方重置');
-  }else{
-   const reasons={off:'未分配本机份额',sampling:'自动校准中',unpriced:'有 '+dev.missing+' 条请求缺少价格',conflict:'本机估算与官方读数不符'};
-   const status=reasons[dev.reason]||'正在核对额度';
-   node('div',box,(a.rule.share?'已分配 '+a.rule.share+'% · ':'')+status,'meter');
-   if(a.rule.share)node('small',box,'本机份额预警暂停，官方额度独立显示。','warn');
+  const reasons={sampling:'自动校准中',unpriced:'有未定价请求',conflict:'估算与官方读数不符'};
+  for(const [label,item,cap,resetLabel] of limits){
+   if(!cap||!item)continue;
+   const title=label==='每日'?'今日累计':'本周累计';
+   if(item.used!=null){
+    const left=cap-item.accountPct;
+    const balance=(left>0?'距预警线还剩 ':'已达到预警线')+(left>0?left.toFixed(2)+'%':'');
+    meter(box,title,item.used,[100],balance+' · '+resetLabel,item.accountPct.toFixed(2)+'% / '+cap+'%');
+   }else{
+    node('div',box,title+' · '+(reasons[item.reason]||'正在核对额度'),'meter');
+    node('small',box,label+'上限预警暂停，官方额度独立显示。','warn');
+   }
   }
   node('small',box,'本周本机计量 $'+fmt(dev.amount)+'（API 等效费用，非实际扣款）');
  }
  const progress='有效区间 '+(ref.count||0)+' / 3';
- if(dev?.reason==='sampling')node('small',box,progress+' · 样本充分后自动启用');
+ if(limits.some(([,item])=>item?.reason==='sampling'))node('small',box,progress+' · 样本充分后自动启用');
  txt('estimate',ref.value?'已自动校准':progress);
  txt('sample',ref.limited?'扫描超时，未合并本次历史记录。':ref.value?
   '已采用 '+ref.count+' 段稳定记录。设备同时使用时估算可能偏高。':
@@ -147,14 +155,14 @@ function render(data){
  $('models').replaceChildren();
  for(const [name,n] of u.models){const row=node('div',$('models'),'','row');node('span',row,name);node('b',row,fmt(n))}
  txt('rebound',a.rebound?'检测到改绑，已排除改绑前的记录。':'');
- $('budget').replaceChildren();
+ $('tokenBudget').hidden=!a.rule.daily;$('budget').replaceChildren();
  if(a.rule.daily)meter($('budget'),'今天',a.daily*100/a.rule.daily,a.rule.local,fmt(a.daily)+' / '+fmt(a.rule.daily)+' Tokens');
  else node('small',$('budget'),'未设置 · 可在下方设置每日 Token 上限');
  const changed=shown!==a.id;
  if(changed||!dirty){
   $('enabled').checked=a.rule.enabled;$('daily').value=a.rule.daily;
-  $('share').value=a.rule.share;
-  for(const k of ['local','five','week','device'])$(k).value=a.rule[k].join(', ');
+  $('share').value=a.rule.share;$('dayShare').value=a.rule.dayShare;
+  for(const k of ['local','five','week'])$(k).value=a.rule[k].join(', ');
   if(changed){dirty=false;txt('result','');$('settings').open=false}shown=a.id;
  }
  txt('stamp','本机 '+time(data.at)+(a.quotaAt&&!a.unavailable?' · 官方 '+time(a.quotaAt):''));
@@ -163,7 +171,7 @@ async function load(force=false,save=null,scan=false,begin=false){
  if(busy)return;busy=true;
  const controls=document.querySelectorAll('button,select,input');controls.forEach(e=>e.disabled=true);
  try{
-  if(!ready){await rpc('ui/initialize',{appInfo:{name:'usage-guard',version:'1.2.0'},appCapabilities:{},protocolVersion:'2026-01-26'});send({method:'ui/notifications/initialized'});ready=true}
+  if(!ready){await rpc('ui/initialize',{appInfo:{name:'usage-guard',version:'1.3.1'},appCapabilities:{},protocolVersion:'2026-01-26'});send({method:'ui/notifications/initialized'});ready=true}
   if(scan)txt('scan','正在匹配记录…');
   const args={selected:save||scan||begin?shown:selected,days,force};if(save)args.save=save;
   const r=await rpc('tools/call',{name:save?'guard_save':scan?'guard_scan':begin?'guard_begin':'usage_refresh',arguments:args});
@@ -180,8 +188,8 @@ $('scan').onclick=()=>load(false,null,true);
 $('begin').onclick=()=>load(true,null,false,true);
 $('form').oninput=()=>{dirty=true;txt('result','未保存')};
 $('form').onsubmit=e=>{
- e.preventDefault();const rule={enabled:$('enabled').checked,daily:+$('daily').value,share:+$('share').value};
- for(const k of ['local','five','week','device']){
+ e.preventDefault();const rule={enabled:$('enabled').checked,daily:+$('daily').value,share:+$('share').value,dayShare:+$('dayShare').value};
+ for(const k of ['local','five','week']){
   const vals=$(k).value.trim();rule[k]=vals?vals.split(/[,，]/).map(Number):[];
   if(rule[k].length>5||rule[k].some((x,i,a)=>!Number.isInteger(x)||x<1||x>100||i&&x<=a[i-1])){
    txt('result','请按升序填写 1–100 的整数');$(k).focus();return;

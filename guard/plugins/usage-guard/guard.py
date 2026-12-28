@@ -13,8 +13,8 @@ import weekly
 
 CC = Path.home() / '.cc-switch'
 HOME = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'CodexUsageGuard'
-DEFAULT = dict(enabled=True, daily=0, local=[70, 85, 95], five=[70, 85, 95], week=[70, 85, 95],
-               share=0, device=[70, 85, 95])
+DEFAULT = dict(enabled=True, daily=0, local=[70, 85, 95], five=[], week=[],
+               share=35, dayShare=7)
 
 
 def key(value):
@@ -50,10 +50,11 @@ def validate(rule):
         raise ValueError
     if type(rule['enabled']) is not bool or type(rule['daily']) is not int or not 0 <= rule['daily'] <= 10**13:
         raise ValueError
-    value = rule['share']
-    if type(value) not in (int,float) or not 0<=value<=100 or not math.isfinite(value) or (0<value<0.01):
-        raise ValueError
-    for name in ('local', 'five', 'week', 'device'):
+    for field in ('share', 'dayShare'):
+        value = rule[field]
+        if type(value) not in (int,float) or not 0<=value<=100 or not math.isfinite(value) or (0<value<0.01):
+            raise ValueError
+    for name in ('local', 'five', 'week'):
         levels = rule[name]
         if (not isinstance(levels, list) or len(levels) > 5 or
                 any(type(v) is not int or not 1 <= v <= 100 for v in levels) or
@@ -141,13 +142,21 @@ def ledger(db, cc=CC, selected='', days=1, save=None, monitor=False, now=None, i
         if save is not None:
             if selected not in accounts:
                 raise ValueError
+            validate(save)
             with db:
+                old = db.execute('SELECT body FROM prefs WHERE aid=?', (selected,)).fetchone()
+                previous = json.loads(old[0]) if old else {}
+                for field, kind in [('share','device'), ('dayShare','dayDevice')]:
+                    if previous.get(field,0) != save[field]:
+                        db.execute('DELETE FROM sent WHERE aid=? AND kind=?', (selected,kind))
                 db.execute('INSERT OR REPLACE INTO prefs VALUES (?,?)',
-                           (selected, json.dumps(validate(save))))
+                           (selected, json.dumps(save)))
         rules = dict(db.execute('SELECT aid,body FROM prefs'))
         for aid, item in accounts.items():
             item['active'] = aid == active
-            item['rule'] = validate({**DEFAULT, **json.loads(rules[aid])}) if aid in rules else DEFAULT.copy()
+            stored = json.loads(rules[aid]) if aid in rules else {}
+            stored.pop('device', None)  # Legacy relative thresholds.
+            item['rule'] = validate({**DEFAULT, **stored})
         chosen = selected or (active if active in accounts else next(iter(accounts), ''))
         for aid, item in accounts.items():
             providers = item.pop('providers')
@@ -178,13 +187,20 @@ def alerts(db, data, notify):
         if account['active']:
             device = account.get('device')
             if device and device['used'] is not None and device['reset']>now:
-                checks.append(('device',str(device['reset']),device['used'],device['reset']))
+                checks.append(('device',str(device['reset']),device['accountPct'],device['reset']))
+            day = account.get('dayDevice')
+            if day and day['used'] is not None and day['reset']>now:
+                checks.append(('dayDevice',today.isoformat(),day['accountPct'],day['reset']))
             for w in account.get('windows', []):
                 kind = {300:'five', 10080:'week'}.get(w['mins'])
                 if kind and w['reset'] > now:
                     checks.append((kind, str(w['reset']), w['used'], w['reset']))
         for kind, cycle, used, expires in checks:
-            levels = [v for v in rule[kind] if v <= used]
+            if kind in ('device','dayDevice'):
+                limit = rule['share' if kind=='device' else 'dayShare']
+                levels = [limit] if limit and used+1e-10>=limit else []
+            else:
+                levels = [v for v in rule[kind] if v <= used]
             if not levels:
                 continue
             with db:

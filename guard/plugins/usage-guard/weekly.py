@@ -2,7 +2,7 @@
 from bisect import bisect_right
 from collections import defaultdict
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import median
 import json
@@ -180,13 +180,13 @@ def device_usage(amount, missing, reset, share, capacity, official):
         reason = 'unpriced'
     elif not budget:
         reason = 'sampling'
-    elif amount > capacity or amount*100/capacity > official+1:
+    elif official is not None and (amount > capacity or amount*100/capacity > official+1):
         # Integer meter readings and refresh lag can account for a small gap.
         # Do not clamp, or replace the local fraction with the account reading.
         reason = 'conflict'
     return dict(reset=reset,amount=round(amount,3),missing=missing or 0,reason=reason,
                 budget=None if reason else round(budget,3),
-                accountPct=None if reason else round(amount*100/capacity,3),
+                accountPct=None if reason else amount*100/capacity,
                 used=None if reason else amount*100/budget)
 
 
@@ -210,7 +210,7 @@ def attach(db, cc, data, monitor=False, scan=False, begin=False):
                     db.execute('DELETE FROM readings WHERE stamp<?',(now-2*WEEK,))
                     db.execute('INSERT OR IGNORE INTO readings VALUES(?,?,?,?)',
                                (aid,a['quotaAt'],reset,week['used']))
-            if not showing and not (active and rule['share']):
+            if not showing and not (active and (rule['share'] or rule['dayShare'])):
                 continue
             ref = calibrate(db,src,aid,providers,now,showing and scan,showing and begin,a.get('plan',''))
             if showing:
@@ -218,3 +218,14 @@ def attach(db, cc, data, monitor=False, scan=False, begin=False):
             if active:
                 amount, missing = costs(src,providers,reset-WEEK,now).fetchone()
                 a['device'] = device_usage(float(amount or 0),missing,reset,rule['share'],ref['value'],week['used'])
+                if rule['dayShare']:
+                    # Both caps use the full weekly capacity. A mid-day weekly reset
+                    # must not erase spending since local midnight.
+                    day = datetime.fromtimestamp(now).replace(hour=0,minute=0,second=0,microsecond=0)
+                    start, end = int(day.timestamp()), int((day+timedelta(days=1)).timestamp())
+                    amount, missing = costs(src,providers,start,now).fetchone()
+                    official = week['used'] if start >= reset-WEEK else None
+                    daily = device_usage(float(amount or 0),missing,end,rule['dayShare'],ref['value'],official)
+                    if a['device']['reason']=='conflict':
+                        daily.update(reason='conflict',used=None,accountPct=None,budget=None)
+                    a['dayDevice'] = daily

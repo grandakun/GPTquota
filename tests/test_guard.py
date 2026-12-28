@@ -120,7 +120,7 @@ class GuardTests(unittest.TestCase):
                 self.read(selected=self.b,save=dict(guard.DEFAULT,local=bad))
 
     def test_thresholds_retry_disable_and_reset(self):
-        data = self.snap(read=self.quota,monitor=True,selected=self.a,save=dict(guard.DEFAULT,daily=400))
+        data = self.snap(read=self.quota,monitor=True,selected=self.a,save=dict(guard.DEFAULT,daily=400,week=[70,85,95]))
         a = data['accounts'][0]
         notify = Mock(return_value=False)
         guard.alerts(self.db,data,notify)
@@ -169,7 +169,7 @@ class GuardTests(unittest.TestCase):
 
     def test_three_device_budgets(self):
         # Same official reading for all three devices. Only B crosses a local threshold.
-        for share, amount, expected in [(50,300,60),(30,270,90),(20,100,50)]:
+        for share, amount, expected in [(50,300,60),(30,300,100),(20,100,50)]:
             with self.subTest(share=share), tempfile.TemporaryDirectory() as home:
                 db=guard.state(Path(home))
                 try:
@@ -180,7 +180,7 @@ class GuardTests(unittest.TestCase):
                     self.src.commit()
                     result=self.quota()
                     result['rateLimits']['primary']['usedPercent']=67
-                    opts=dict(selected=self.a,save=dict(guard.DEFAULT,share=share))
+                    opts=dict(selected=self.a,save=dict(guard.DEFAULT,share=share,dayShare=0))
                     data=monitor.snapshot(db,self.path,now=self.now,read=lambda:result,monitor=True,**opts)
                     self.assertAlmostEqual(data['accounts'][0]['device']['used'],expected)
                     notify=Mock(return_value=True)
@@ -188,9 +188,81 @@ class GuardTests(unittest.TestCase):
                         guard.alerts(db,data,notify)
                     self.assertEqual(notify.call_count,int(share==30))
                     if share==30:
-                        self.assertEqual(notify.call_args.args[1:],('device',90,85))
+                        self.assertEqual(notify.call_args.args[1:],('device',30,30))
                 finally:
                     db.close()
+
+    def test_local_only_defaults_ignore_account_and_partial_use(self):
+        self.seed_meter(self.db)
+        with self.src:
+            self.src.execute("UPDATE proxy_request_logs SET total_cost_usd=34.99 WHERE created_at=?",(self.now,))
+        data=self.snap(read=self.quota,monitor=True)
+        a=data['accounts'][0]
+        self.assertEqual((a['rule']['share'],a['rule']['dayShare']),(35,7))
+        self.assertGreater(a['dayDevice']['used'],99)
+        self.assertLess(a['dayDevice']['accountPct'],7)
+        notify=Mock(return_value=True)
+        guard.alerts(self.db,data,notify)
+        notify.assert_not_called()
+
+    def test_two_caps_use_whole_account_and_distinct_alerts(self):
+        self.seed_meter(self.db)
+        with self.src:
+            self.src.execute("UPDATE proxy_request_logs SET total_cost_usd=35 WHERE created_at=?",(self.now,))
+        quota=self.quota()
+        quota['rateLimits']['primary']['usedPercent']=8
+        data=self.snap(read=lambda:quota,monitor=True,selected=self.a,
+                       save=guard.DEFAULT.copy())
+        a=data['accounts'][0]
+        self.assertEqual(a['device']['budget'],350)
+        self.assertEqual(a['dayDevice']['budget'],70)
+        self.assertEqual(a['dayDevice']['used'],100)
+        self.assertAlmostEqual(a['device']['used'],71.5/350*100)
+        notify=Mock(return_value=True)
+        guard.alerts(self.db,data,notify)
+        guard.alerts(self.db,data,notify)
+        self.assertEqual(notify.call_count,1)
+        self.assertEqual(notify.call_args.args[1:],('dayDevice',7,7))
+        self.assertEqual(data['accounts'][1]['rule']['dayShare'],7)
+        with self.src:
+            self.src.execute("UPDATE proxy_request_logs SET total_cost_usd=210 WHERE created_at=?",
+                             (self.now-3*86400,))
+        self.now+=150
+        quota['rateLimits']['primary']['usedPercent']=30
+        guard.alerts(self.db,self.snap(read=lambda:quota,monitor=True),notify)
+        self.assertEqual(notify.call_count,1)  # 28% is below the 35% weekly limit.
+        with self.src:
+            self.src.execute("UPDATE proxy_request_logs SET total_cost_usd=280 WHERE created_at=?",
+                             (self.now-3*86400-150,))
+        self.now+=150
+        quota['rateLimits']['primary']['usedPercent']=35
+        guard.alerts(self.db,self.snap(read=lambda:quota,monitor=True),notify)
+        self.assertEqual(notify.call_count,2)
+        self.assertEqual(notify.call_args.args[1:],('device',35,35))
+
+    def test_midday_week_reset_and_local_midnight(self):
+        self.seed_meter(self.db)
+        self.now+=3600
+        quota=self.quota()
+        quota['rateLimits']['primary'].update(usedPercent=0,resetsAt=self.now+weekly.WEEK-60)
+        a=self.snap(read=lambda:quota,selected=self.a,
+                    save=dict(guard.DEFAULT,share=35,dayShare=7))['accounts'][0]
+        self.assertEqual(a['device']['amount'],0)
+        self.assertEqual(a['dayDevice']['amount'],3)
+        self.assertEqual(a['dayDevice']['budget'],70)
+        self.now=a['dayDevice']['reset']
+        b=self.snap(read=lambda:quota)['accounts'][0]
+        self.assertEqual(b['dayDevice']['amount'],0)
+        self.assertEqual(b['device']['reset'],a['device']['reset'])
+
+    def test_legacy_rule_and_invalid_daily_percent(self):
+        with self.db:
+            old={k:v for k,v in guard.DEFAULT.items() if k!='dayShare'}
+            self.db.execute('INSERT INTO prefs VALUES(?,?)',(self.a,json.dumps(old)))
+        self.assertEqual(self.read()['accounts'][0]['rule']['dayShare'],7)
+        for bad in (-1, 101, True, 0.001):
+            with self.assertRaises(ValueError):
+                self.read(selected=self.a,save=dict(guard.DEFAULT,dayShare=bad))
 
     def test_window_jitter_and_early_reset(self):
         opts=dict(selected=self.a,save=dict(guard.DEFAULT,share=25))
@@ -240,7 +312,7 @@ class GuardTests(unittest.TestCase):
         with self.db:
             self.db.execute('INSERT INTO prefs VALUES(?,?)',(self.a,json.dumps(old)))
         rule=self.read()['accounts'][0]['rule']
-        self.assertEqual((rule['daily'],rule['share']),(300,0))
+        self.assertEqual((rule['daily'],rule['share']),(300,35))
 
     def test_calibration_and_missing_cost(self):
         points=[(self.now+i,self.now+1000+i%4,i//10) for i in range(101)]

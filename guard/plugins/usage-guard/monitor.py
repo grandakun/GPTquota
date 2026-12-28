@@ -42,7 +42,7 @@ def query():
         timeout = threading.Timer(12, proc.kill)
         timeout.start()
         try:
-            rpc('initialize', {'clientInfo': {'name':'usage_guard','version':'1.2.0'}}, 1)
+            rpc('initialize', {'clientInfo': {'name':'usage_guard','version':'1.3.1'}}, 1)
             rpc('initialized', {})
             return rpc('account/rateLimits/read', {}, 2)
         finally:
@@ -90,7 +90,7 @@ def snapshot(db, cc=CC, force=False, read=query, scan=False, begin=False, **opti
         if not account['active'] or account['id'] != active:
             account['active'] = False
             continue
-        if options.get('monitor') and not account['rule']['enabled'] and not account['rule']['share']:
+        if options.get('monitor') and not account['rule']['enabled'] and not (account['rule']['share'] or account['rule']['dayShare']):
             continue
         quota = cached(db, 1)
         age = now-quota.get('at',0)
@@ -114,9 +114,14 @@ def snapshot(db, cc=CC, force=False, read=query, scan=False, begin=False, **opti
 
 def toast(label, kind, used, level):
     title = {'local':'本机每日预算', 'five':'5 小时额度', 'week':'账号每周额度',
-             'device':'本机周份额（估算）'}[kind]
+             'device':'本机每周上限（估算）','dayDevice':'本机每日上限（估算）'}[kind]
     # Dynamic text is data, never a PowerShell command or XML fragment.
-    env = dict(os.environ, GUARD_TEXT=f'{label}  ·  {title}已用 {used:.1f}%（预警线 {level}%）')
+    if kind in ('device','dayDevice'):
+        period = '今日' if kind=='dayDevice' else '本周'
+        text = f'{label} · 本机{period}用量约 {used:.2f}%，已达到 {level:g}% 预警线'
+    else:
+        text = f'{label} · {title}已用 {used:.1f}%（预警线 {level}%）'
+    env = dict(os.environ, GUARD_TEXT=text)
     script = r"""
 $ErrorActionPreference='Stop'
 [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime] | Out-Null
