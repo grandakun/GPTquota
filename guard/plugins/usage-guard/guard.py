@@ -14,7 +14,7 @@ import weekly
 CC = Path.home() / '.cc-switch'
 HOME = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'CodexUsageGuard'
 DEFAULT = dict(enabled=True, daily=0, local=[70, 85, 95], five=[70, 85, 95], week=[70, 85, 95],
-               share=0, capacity=0, device=[70, 85, 95])
+               share=0, device=[70, 85, 95])
 
 
 def key(value):
@@ -32,6 +32,16 @@ def state(home=HOME):
     CREATE TABLE IF NOT EXISTS cache (id INTEGER PRIMARY KEY, body TEXT);
     """)
     weekly.setup(db)
+    # v1.1 stored a manual dollar capacity. Retire only its device alerts,
+    # otherwise a bogus overrun would suppress real alerts for the whole week.
+    with db:
+        for aid, body in db.execute("SELECT aid,body FROM prefs WHERE body LIKE '%\"capacity\"%'").fetchall():
+            rule = json.loads(body)
+            rule.pop('capacity', None)
+            if db.execute('UPDATE prefs SET body=? WHERE aid=? AND body=?',
+                          (json.dumps(rule), aid, body)).rowcount:
+                db.execute("DELETE FROM sent WHERE aid=? AND kind='device'", (aid,))
+                db.execute('DELETE FROM reference WHERE aid=?', (aid,))
     return db
 
 
@@ -40,11 +50,8 @@ def validate(rule):
         raise ValueError
     if type(rule['enabled']) is not bool or type(rule['daily']) is not int or not 0 <= rule['daily'] <= 10**13:
         raise ValueError
-    for name,limit in [('share',100),('capacity',10**9)]:
-        value=rule[name]
-        if type(value) not in (int,float) or not 0<=value<=limit or not math.isfinite(value) or (0<value<0.01):
-            raise ValueError
-    if rule['share'] and not rule['capacity']:
+    value = rule['share']
+    if type(value) not in (int,float) or not 0<=value<=100 or not math.isfinite(value) or (0<value<0.01):
         raise ValueError
     for name in ('local', 'five', 'week', 'device'):
         levels = rule[name]

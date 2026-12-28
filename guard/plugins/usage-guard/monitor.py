@@ -42,7 +42,7 @@ def query():
         timeout = threading.Timer(12, proc.kill)
         timeout.start()
         try:
-            rpc('initialize', {'clientInfo': {'name':'usage_guard','version':'1.1.0'}}, 1)
+            rpc('initialize', {'clientInfo': {'name':'usage_guard','version':'1.2.0'}}, 1)
             rpc('initialized', {})
             return rpc('account/rateLimits/read', {}, 2)
         finally:
@@ -90,7 +90,7 @@ def snapshot(db, cc=CC, force=False, read=query, scan=False, begin=False, **opti
         if not account['active'] or account['id'] != active:
             account['active'] = False
             continue
-        if options.get('monitor') and not account['rule']['enabled']:
+        if options.get('monitor') and not account['rule']['enabled'] and not account['rule']['share']:
             continue
         quota = cached(db, 1)
         age = now-quota.get('at',0)

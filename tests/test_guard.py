@@ -156,17 +156,31 @@ class GuardTests(unittest.TestCase):
                 'selected':self.a,'save':dict(guard.DEFAULT,daily=99)}})
             self.assertEqual(result['structuredContent']['accounts'][0]['rule']['daily'],99)
 
+    def seed_meter(self, db):
+        # Previous window, four observed percentage changes. Each full point
+        # corresponds to ten $1 cost units. No manual baseline is supplied.
+        t = self.now - 8*86400
+        with db, self.src:
+            db.executemany('INSERT INTO readings VALUES(?,?,?,?)',
+                           [(self.a,t+i*60,t+10000,i) for i in range(5)])
+            self.src.executemany("""INSERT INTO proxy_request_logs VALUES
+                ('p1','codex','proxy',?,'model',100,60,10,20,1,'codex_thread',1)""",
+                [(t+i*6,) for i in range(1,41)])
+
     def test_three_device_budgets(self):
         # Same official reading for all three devices. Only B crosses a local threshold.
         for share, amount, expected in [(50,300,60),(30,270,90),(20,100,50)]:
             with self.subTest(share=share), tempfile.TemporaryDirectory() as home:
                 db=guard.state(Path(home))
                 try:
-                    self.src.execute("UPDATE proxy_request_logs SET total_cost_usd=?", (amount/3,))
+                    self.src.execute("DELETE FROM proxy_request_logs WHERE created_at<?",(self.now-7*86400,))
+                    self.seed_meter(db)
+                    self.src.execute("UPDATE proxy_request_logs SET total_cost_usd=? WHERE created_at>=?",
+                                     (amount/3,self.now-7*86400))
                     self.src.commit()
                     result=self.quota()
                     result['rateLimits']['primary']['usedPercent']=67
-                    opts=dict(selected=self.a,save=dict(guard.DEFAULT,share=share,capacity=1000))
+                    opts=dict(selected=self.a,save=dict(guard.DEFAULT,share=share))
                     data=monitor.snapshot(db,self.path,now=self.now,read=lambda:result,monitor=True,**opts)
                     self.assertAlmostEqual(data['accounts'][0]['device']['used'],expected)
                     notify=Mock(return_value=True)
@@ -179,7 +193,7 @@ class GuardTests(unittest.TestCase):
                     db.close()
 
     def test_window_jitter_and_early_reset(self):
-        opts=dict(selected=self.a,save=dict(guard.DEFAULT,share=25,capacity=20))
+        opts=dict(selected=self.a,save=dict(guard.DEFAULT,share=25))
         first=self.snap(read=self.quota,**opts)
         window=first['accounts'][0]['device']
         self.assertEqual(window['amount'],4.5)
@@ -193,31 +207,32 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(changed['accounts'][0]['device']['amount'],0)
 
     def test_no_cross_account_fallback(self):
-        opts=dict(selected=self.a,save=dict(guard.DEFAULT,share=30,capacity=100))
+        opts=dict(selected=self.a,save=dict(guard.DEFAULT,share=30))
         data=self.snap(read=lambda:self.quota('account-b'),**opts)
         self.assertTrue(all('device' not in a and '_providers' not in a for a in data['accounts']))
         with self.assertRaises(ValueError):
-            self.read(selected=self.a,save=dict(guard.DEFAULT, share=50))
+            self.read(selected=self.a,save=dict(guard.DEFAULT, share=50,capacity=35))
         with self.assertRaises(ValueError):
-            self.read(selected=self.a,save=dict(guard.DEFAULT,share=101,capacity=10))
+            self.read(selected=self.a,save=dict(guard.DEFAULT,share=101))
 
     def test_exclusive_start_excludes_older_samples_and_keeps_share(self):
-        self.snap(read=self.quota,selected=self.a,save=dict(guard.DEFAULT,share=40,capacity=3000))
+        self.snap(read=self.quota,selected=self.a,save=dict(guard.DEFAULT,share=40))
         self.now+=180
         data=self.snap(read=self.quota,begin=True)
         self.assertEqual(data['accounts'][0]['reference']['started'],self.now)
         self.assertEqual(data['accounts'][0]['reference']['points'],1)
-        self.assertEqual(data['accounts'][0]['device']['budget'],1200)
+        self.assertIsNone(data['accounts'][0]['device']['budget'])
+        self.assertEqual(data['accounts'][0]['rule']['share'],40)
         with self.assertRaises(ValueError):
             self.snap(read=self.quota,begin=True,selected=self.b)
 
-    def test_early_reset_excludes_old_baseline(self):
+    def test_early_reset_cannot_form_a_cross_window_interval(self):
         self.snap(read=self.quota,begin=True)
         self.now+=180
         result=self.quota()
         result['rateLimits']['primary'].update(resetsAt=self.now+weekly.WEEK,usedPercent=0)
         data=self.snap(read=lambda:result)
-        self.assertEqual(data['accounts'][0]['reference']['points'],1)
+        self.assertEqual(data['accounts'][0]['reference']['count'],0)
 
     def test_upgrade_preserves_preferences(self):
         old={k:v for k,v in guard.DEFAULT.items() if k not in ('share','capacity','device')}
@@ -232,9 +247,55 @@ class GuardTests(unittest.TestCase):
         rows=[(self.now+i,2.) for i in range(101)]
         self.assertEqual(weekly.summarize(points,rows)['value'],2000)
         self.assertEqual(weekly.summarize(points[:20],rows)['value'],0)
-        self.assertEqual(weekly.summarize(points,rows+[(self.now+3,0)])['value'],0)
-        divided=[(t,reset+(10000 if i>=50 else 0),v) for i,(t,reset,v) in enumerate(points)]
+        self.assertEqual(weekly.summarize(points[:41],rows+[(self.now+23,0)])['value'],0)
+        divided=[(t,reset+(10000 if i>=20 else 0),v) for i,(t,reset,v) in enumerate(points[:41])]
         self.assertEqual(weekly.summarize(divided,rows)['value'],0)
+
+    def test_migrate_spurious_alerts_once(self):
+        with self.db:
+            self.db.execute('INSERT INTO prefs VALUES(?,?)',
+                            (self.a,json.dumps(dict(guard.DEFAULT,share=7,capacity=35))))
+            self.db.executemany('INSERT INTO sent VALUES(?,?,?,?,?)',
+                [(self.a,kind,'1',70,self.now+400) for kind in ('week','device','local')])
+        guard.state(self.path).close()
+        rule = self.read()['accounts'][0]['rule']
+        self.assertEqual(rule['share'],7)
+        self.assertNotIn('capacity',rule)
+        self.assertEqual({x[0] for x in self.db.execute('SELECT kind FROM sent')},{'local','week'})
+        with self.db:
+            self.db.execute('INSERT INTO sent VALUES(?,?,?,?,?)',(self.a,'device','1',85,self.now+400))
+        guard.state(self.path).close()
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM sent').fetchone()[0],3)
+
+    def test_first_run_and_mismatched_estimate_never_alert(self):
+        result = self.quota()
+        result['rateLimits']['primary']['usedPercent']=6
+        with self.src:
+            self.src.execute("UPDATE proxy_request_logs SET total_cost_usd=113")
+        opt=dict(monitor=True,read=lambda:result,selected=self.a,save=dict(guard.DEFAULT,share=7))
+        data=self.snap(**opt)
+        dev=data['accounts'][0]['device']
+        self.assertEqual(dev['amount'],339)
+        self.assertEqual(dev['reason'],'sampling')
+        self.assertIsNone(dev['used'])
+        self.seed_meter(self.db)
+        data=self.snap(**opt)
+        self.assertEqual(data['accounts'][0]['device']['reason'],'conflict')
+        notify=Mock(return_value=True)
+        guard.alerts(self.db,data,notify)
+        notify.assert_not_called()
+        self.assertIsNone(weekly.device_usage(339,1,1000,7,5500,6)['used'])
+        self.assertIsNone(weekly.device_usage(339,0,1000,7,35,6)['used'])
+
+    def test_reject_remote_jumps_gaps_and_scattered_prices(self):
+        t=self.now
+        points=[(t+60*i,t+3600,i) for i in range(5)]
+        rows=[(t+6*i,1.) for i in range(1,41)]
+        self.assertEqual(weekly.summarize(points,rows)['count'],3)
+        self.assertEqual(weekly.summarize(points,rows[:20])['value'],0)
+        self.assertEqual(weekly.summarize(points[:-1]+[(t+240,t+3600,9)],rows)['value'],0)
+        self.assertEqual(weekly.summarize(points[:-1]+[(t+800,t+3600,4)],rows)['value'],0)
+        self.assertEqual(weekly.summarize(points,rows+[(t+110,500)])['value'],0)
 
     def test_scanner_matches_session_time_and_usage(self):
         from datetime import datetime

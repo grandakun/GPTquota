@@ -12,15 +12,15 @@ URI = 'ui://usage-guard/usage.html'
 MIME = 'text/html;profile=mcp-app'
 PANEL = (HERE / 'panel.html').read_text(encoding='utf-8')
 RESOURCE = {'uri': URI, 'name': 'Codex Usage Guard', 'mimeType': MIME}
-INFO = {'name': 'usage-guard', 'version': '1.1.0', 'title': 'Codex Usage Guard'}
+INFO = {'name': 'usage-guard', 'version': '1.2.0', 'title': 'Codex Usage Guard'}
 FIELDS = {'selected': {'type': 'string', 'maxLength': 24}, 'days': {'type': 'integer', 'enum':[1,7,30]},
           'force': {'type': 'boolean'}}
 OPTIONS = {'type':'object', 'properties':FIELDS, 'additionalProperties':False}
 LEVELS = dict(type='array', items=dict(type='integer', minimum=1, maximum=100), maxItems=5)
 RULE = dict(type='object', properties=dict(enabled=dict(type='boolean'), daily=dict(type='integer', minimum=0),
             local=LEVELS, five=LEVELS, week=LEVELS, device=LEVELS,
-            share=dict(type='number',minimum=0,maximum=100), capacity=dict(type='number',minimum=0,maximum=10**9)),
-            required=['enabled','daily','local','five','week','share','capacity','device'],
+            share=dict(type='number',minimum=0,maximum=100)),
+            required=['enabled','daily','local','five','week','share','device'],
             additionalProperties=False)
 SAVE = dict(type='object', properties={**FIELDS, 'save':RULE}, required=['selected','save'], additionalProperties=False)
 READ_ONLY = {'readOnlyHint': True, 'destructiveHint': False, 'openWorldHint': True, 'idempotentHint': True}
