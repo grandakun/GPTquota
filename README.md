@@ -1,6 +1,8 @@
 # Codex Usage Guard
 
-本分支基于 [Token Lens](https://github.com/zh-984/GPTquota) 增加独立的 Windows 插件。按 CC Switch 账号统计本机 Token，查看当前登录账号的官方额度，设置每日预算和分级通知。原版 Token Lens 保留在下方。
+本分支基于 [Token Lens](https://github.com/zh-984/GPTquota) 增加独立的 Windows 插件。按 CC Switch 账号统计本机 Token，查看当前登录账号的官方额度，校准本机周份额并设置分级通知。原版 Token Lens 保留在下方。
+
+**v1.1.0** 支持同一账号在多台设备上分配不同百分比。各设备需要使用相同的账号周容量基准。分配结果只用于本机估算和预警，不会在服务端锁定或预留额度。
 
 **[安装与使用](guard/README.md)** · [插件源码](guard/plugins/usage-guard) · [回归测试](tests/test_guard.py)
 

@@ -1,6 +1,7 @@
 """Account-scoped, read-only CC Switch ledger and local alert state."""
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -8,10 +9,12 @@ import time
 from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
+import weekly
 
 CC = Path.home() / '.cc-switch'
 HOME = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'CodexUsageGuard'
-DEFAULT = dict(enabled=True, daily=0, local=[70, 85, 95], five=[70, 85, 95], week=[70, 85, 95])
+DEFAULT = dict(enabled=True, daily=0, local=[70, 85, 95], five=[70, 85, 95], week=[70, 85, 95],
+               share=0, capacity=0, device=[70, 85, 95])
 
 
 def key(value):
@@ -28,6 +31,7 @@ def state(home=HOME):
         expires INTEGER, PRIMARY KEY(aid,kind,cycle,level));
     CREATE TABLE IF NOT EXISTS cache (id INTEGER PRIMARY KEY, body TEXT);
     """)
+    weekly.setup(db)
     return db
 
 
@@ -36,7 +40,13 @@ def validate(rule):
         raise ValueError
     if type(rule['enabled']) is not bool or type(rule['daily']) is not int or not 0 <= rule['daily'] <= 10**13:
         raise ValueError
-    for name in ('local', 'five', 'week'):
+    for name,limit in [('share',100),('capacity',10**9)]:
+        value=rule[name]
+        if type(value) not in (int,float) or not 0<=value<=limit or not math.isfinite(value) or (0<value<0.01):
+            raise ValueError
+    if rule['share'] and not rule['capacity']:
+        raise ValueError
+    for name in ('local', 'five', 'week', 'device'):
         levels = rule[name]
         if (not isinstance(levels, list) or len(levels) > 5 or
                 any(type(v) is not int or not 1 <= v <= 100 for v in levels) or
@@ -111,7 +121,7 @@ def usage(src, providers, start, now):
                 models=sorted(models, key=lambda x: -x[1]))
 
 
-def ledger(db, cc=CC, selected='', days=1, save=None, monitor=False, now=None):
+def ledger(db, cc=CC, selected='', days=1, save=None, monitor=False, now=None, internal=False):
     now = int(time.time()) if now is None else now
     today = date.fromtimestamp(now)
     if type(days) is not int or days not in (1, 7, 30) or not isinstance(selected, str):
@@ -130,10 +140,12 @@ def ledger(db, cc=CC, selected='', days=1, save=None, monitor=False, now=None):
         rules = dict(db.execute('SELECT aid,body FROM prefs'))
         for aid, item in accounts.items():
             item['active'] = aid == active
-            item['rule'] = validate(json.loads(rules[aid])) if aid in rules else DEFAULT.copy()
+            item['rule'] = validate({**DEFAULT, **json.loads(rules[aid])}) if aid in rules else DEFAULT.copy()
         chosen = selected or (active if active in accounts else next(iter(accounts), ''))
         for aid, item in accounts.items():
             providers = item.pop('providers')
+            if internal:
+                item['_providers'] = providers
             item['rebound'] = any(since > midnight(today-timedelta(days=days-1)) for _,since in providers)
             if monitor and item['rule']['enabled'] and item['rule']['daily']:
                 item['daily'] = usage(src, providers, midnight(today), now)['tokens']
@@ -157,6 +169,9 @@ def alerts(db, data, notify):
             checks.append(('local', today.isoformat(), account['daily']*100/rule['daily'],
                            midnight(today+timedelta(days=1))))
         if account['active']:
+            device = account.get('device')
+            if device and device['used'] is not None and device['reset']>now:
+                checks.append(('device',str(device['reset']),device['used'],device['reset']))
             for w in account.get('windows', []):
                 kind = {300:'five', 10080:'week'}.get(w['mins'])
                 if kind and w['reset'] > now:

@@ -45,7 +45,7 @@ if (!$PanelOnly -and !(Test-Path -LiteralPath $pythonw)) {throw 'pythonw.exe not
 $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent (Join-Path $root $market))
 $null = New-Item -ItemType Directory -Force -Path (Join-Path $plugin '.codex-plugin')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot $market) -Destination (Join-Path $root $market) -Force
-foreach ($file in @('.codex-plugin\plugin.json','guard.py','monitor.py','panel.html','server.py')) {
+foreach ($file in @('.codex-plugin\plugin.json','guard.py','monitor.py','weekly.py','panel.html','server.py')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "plugins\usage-guard\$file") -Destination (Join-Path $plugin $file) -Force
 }
 $config = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'plugins\usage-guard\.mcp.json') | ConvertFrom-Json

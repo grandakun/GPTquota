@@ -24,6 +24,12 @@ nav [aria-pressed=true]{background:var(--paper);color:var(--text);box-shadow:0 1
 input{accent-color:var(--green)}#save{background:var(--green);color:var(--paper);font-weight:600}form .row{margin-top:12px}
 footer{border-top:1px solid var(--line);padding-top:10px}#error:not(:empty),#note:not(:empty){padding-top:8px}
 @media(max-width:325px){main{padding:10px}nav button{padding:3px 5px}.row,header{flex-wrap:wrap}#models .row{flex-wrap:nowrap}}
+#configure{font-size:12px;color:var(--green);padding:3px 9px}
+#calibration{margin:10px 0;background:var(--soft);border-radius:9px;padding:10px}
+#calibration button{font-size:12px;padding:5px 8px}
+#calibration .row{flex-wrap:wrap}
+#deviceBox small{display:block;margin-top:5px}
+#settings[open]{padding-top:10px}
 </style></head>
 <body><main>
 <header><h1>Usage Guard</h1><div class="row"><span id="status" class="muted">正在连接</span><button id="refresh" title="刷新用量" aria-label="刷新用量">↻</button></div></header>
@@ -31,6 +37,8 @@ footer{border-top:1px solid var(--line);padding-top:10px}#error:not(:empty),#not
 <p id="error" role="alert"></p>
 <div id="data" hidden>
 <section><div class="row"><h2>官方额度</h2><small id="plan"></small></div><div id="windows"></div><p class="muted" id="note"></p></section>
+<section><div class="row"><h2>本机周份额 · 估算</h2><button id="configure">分配与校准</button></div>
+<div id="deviceBox"></div></section>
 <section><div class="row"><h2>本机用量</h2><nav><button data-day="1">今天</button><button data-day="7">7 天</button><button data-day="30">30 天</button></nav></div>
 <div style="margin-top:10px"><span id="total"></span> <small>Tokens</small></div>
 <p class="muted" id="requests"></p><div id="metrics"></div><div id="models"></div>
@@ -39,6 +47,16 @@ footer{border-top:1px solid var(--line);padding-top:10px}#error:not(:empty),#not
 <details id="settings"><summary>预警设置</summary>
 <form id="form">
 <label><input type="checkbox" id="enabled"> 启用此账号的 Windows 提醒</label>
+<label>本机分配比例 %（0 关闭周份额）<input type="number" id="share" min="0" max="100" step="0.01" required></label>
+<label>整个账号的周容量（API 等效美元）<input type="number" id="capacity" min="0" max="1000000000" step="0.01" required></label>
+<small>各设备使用同一容量，比例合计不超过 100%。这是计量单位，不会产生 API 账单。</small>
+<div id="calibration">
+<b id="estimate"></b><p id="sample" class="muted"></p>
+<div class="row"><button type="button" id="begin">从现在起校准</button><button type="button" id="scan">扫描近 7 天用量</button><button type="button" id="apply" hidden>填入参考值</button></div>
+<p class="muted" id="baseline"></p>
+<small>仅在校准期间由此机独占账号时采用。其他设备或 ChatGPT 并发会低估容量。扫描仅在本机匹配会话用量记录。</small>
+</div>
+<label>本机周份额已用 %<input type="text" id="device"></label>
 <label>每日预算（Token，0 表示不设上限）<input id="daily" type="number" min="0" step="1" max="10000000000000" required></label>
 <label>本机预算已用 %<input type="text" id="local"></label>
 <label>官方 5 小时已用 %<input type="text" id="five"></label>
@@ -57,7 +75,7 @@ let selected='',days=1,seq=0,busy=false,ready=false,dirty=false,shown='';
 const pending=new Map();
 function send(msg){parent.postMessage({jsonrpc:'2.0',...msg},'*')}
 function rpc(method,params){return new Promise((resolve,reject)=>{
- const id=++seq,timeout=setTimeout(()=>{pending.delete(id);reject(Error())},20000);
+ const id=++seq,timeout=setTimeout(()=>{pending.delete(id);reject(Error())},35000);
  pending.set(id,m=>{clearTimeout(timeout);if(m.error)reject(Error());else resolve(m.result)});send({id,method,params})
 })}
 window.addEventListener('message',e=>{
@@ -96,6 +114,23 @@ function render(data){
   el.dataset.reset=w.reset;
  }
  tick();
+ const dev=a.device,ref=a.reference||{},box=$('deviceBox');
+ box.replaceChildren();
+ if(!dev)node('small',box,'暂未核实此账号的官方周窗口，暂停周份额估算。');
+ else{
+  if(dev.used!=null){
+   meter(box,'分配 '+a.rule.share+'%',dev.used,a.rule.device,fmt(dev.amount)+' / '+fmt(dev.budget)+' API 等效美元');
+   node('small',box,'约占全账号周容量 '+(dev.amount*100/a.rule.capacity).toFixed(2)+'% · 随官方周窗口重置');
+  }else node('small',box,'本周累计 '+fmt(dev.amount)+' API 等效美元 · 请设置容量和比例');
+  if(dev.missing)node('small',box,dev.missing+' 条记录未定价，用量可能偏低。','warn');
+ }
+ txt('estimate',ref.limited?'扫描未完成，请稍后重试':ref.value?'周容量参考值 '+fmt(ref.value):'暂缺可靠的周容量样本');
+ txt('sample',ref.limited?'本次未采用不完整数据。':ref.value?
+  ref.count+' 个有效周期'+(ref.count>1?' · 范围 '+fmt(ref.low)+' – '+fmt(ref.high):' · 单周期估算')+(ref.excluded?' · 排除 '+ref.excluded+' 个异常或缺价周期':''):
+  '最大观测变化 '+(ref.span||0)+' 个百分点，至少需要 10 个百分点和完整定价。');
+ $('apply').hidden=!ref.value;$('apply').dataset.value=ref.value||0;
+ $('begin').hidden=!dev;
+ txt('baseline',ref.started?(ref.expired?'采样周期已结束':'采样起点 '+new Date(ref.started*1000).toLocaleString('zh-CN')):ref.scanned?'依据近七天匹配到的记录':'');
  txt('note',!a.active?'该账号未在 Codex 登录或无法核对身份，仅显示本机统计。':a.unavailable?'无法核实官方额度，稍后将重试。':!a.windows.length?'当前套餐未返回有效额度窗口。':'');
  const u=a.usage,[input,hit,write,out]=u.parts;
  for(const b of document.querySelectorAll('nav button'))b.setAttribute('aria-pressed',+b.dataset.day===days);
@@ -112,30 +147,37 @@ function render(data){
  const changed=shown!==a.id;
  if(changed||!dirty){
   $('enabled').checked=a.rule.enabled;$('daily').value=a.rule.daily;
-  for(const k of ['local','five','week'])$(k).value=a.rule[k].join(', ');
+  for(const k of ['share','capacity'])$(k).value=a.rule[k];
+  for(const k of ['local','five','week','device'])$(k).value=a.rule[k].join(', ');
   if(changed){dirty=false;txt('result','');$('settings').open=false}shown=a.id;
  }
  txt('stamp','本机 '+time(data.at)+(a.quotaAt&&!a.unavailable?' · 官方 '+time(a.quotaAt):''));
 }
-async function load(force=false,save=null){
+async function load(force=false,save=null,scan=false,begin=false){
  if(busy)return;busy=true;
  const controls=document.querySelectorAll('button,select,input');controls.forEach(e=>e.disabled=true);
  try{
-  if(!ready){await rpc('ui/initialize',{appInfo:{name:'usage-guard',version:'1.0.0'},appCapabilities:{},protocolVersion:'2026-01-26'});send({method:'ui/notifications/initialized'});ready=true}
-  const args={selected:save?shown:selected,days,force};if(save)args.save=save;
-  const r=await rpc('tools/call',{name:save?'guard_save':'usage_refresh',arguments:args});
+  if(!ready){await rpc('ui/initialize',{appInfo:{name:'usage-guard',version:'1.1.0'},appCapabilities:{},protocolVersion:'2026-01-26'});send({method:'ui/notifications/initialized'});ready=true}
+  if(scan)txt('scan','正在匹配记录…');
+  const args={selected:save||scan||begin?shown:selected,days,force};if(save)args.save=save;
+  const r=await rpc('tools/call',{name:save?'guard_save':scan?'guard_scan':begin?'guard_begin':'usage_refresh',arguments:args});
   if(!r?.structuredContent)throw Error();
   if(save){dirty=false;txt('result','已保存')}
   render(r.structuredContent);
  }catch{
-  txt('error',save?'保存失败，请重试。':'读取失败，请检查 CC Switch 与插件连接。');
-  if(!save){$('data').hidden=true;txt('status','未连接')}
- }finally{busy=false;controls.forEach(e=>e.disabled=false)}
+  txt('error',save?'保存失败，请重试。':begin?'校准未启动，请核查登录账号和官方周窗口。':'读取失败，请检查 CC Switch 与插件连接。');
+  if(!save&&!begin){$('data').hidden=true;txt('status','未连接')}
+ }finally{busy=false;txt('scan','扫描近 7 天用量');controls.forEach(e=>e.disabled=false)}
 }
+$('configure').onclick=()=>{$('settings').open=true;$('share').focus();$('settings').scrollIntoView()};
+$('scan').onclick=()=>load(false,null,true);
+$('begin').onclick=()=>load(true,null,false,true);
+$('apply').onclick=()=>{$('capacity').value=$('apply').dataset.value;$('form').oninput();$('capacity').focus()};
 $('form').oninput=()=>{dirty=true;txt('result','未保存')};
 $('form').onsubmit=e=>{
- e.preventDefault();const rule={enabled:$('enabled').checked,daily:+$('daily').value};
- for(const k of ['local','five','week']){
+ e.preventDefault();const rule={enabled:$('enabled').checked,daily:+$('daily').value,share:+$('share').value,capacity:+$('capacity').value};
+ if(rule.share&&!rule.capacity){txt('result','请填写周容量');$('capacity').focus();return}
+ for(const k of ['local','five','week','device']){
   const vals=$(k).value.trim();rule[k]=vals?vals.split(/[,，]/).map(Number):[];
   if(rule[k].length>5||rule[k].some((x,i,a)=>!Number.isInteger(x)||x<1||x>100||i&&x<=a[i-1])){
    txt('result','请按升序填写 1–100 的整数');$(k).focus();return;

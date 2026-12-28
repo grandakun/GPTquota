@@ -12,6 +12,7 @@ sys.path.insert(0, str(PLUGIN))
 import guard
 import monitor
 import server
+import weekly
 
 
 class GuardTests(unittest.TestCase):
@@ -26,7 +27,8 @@ class GuardTests(unittest.TestCase):
         self.src.executescript("""
         CREATE TABLE providers(id, name, app_type, category, meta);
         CREATE TABLE proxy_request_logs(provider_id,app_type,data_source,created_at,
-          model,input_tokens,cache_read_tokens,cache_creation_tokens,output_tokens,input_token_semantics);
+          model,input_tokens,cache_read_tokens,cache_creation_tokens,output_tokens,input_token_semantics,
+          session_id, total_cost_usd);
         """)
         self.now = int(time.mktime((2026,10,20,12,0,0,0,0,-1)))
         self.a, self.b = guard.key('account-a'), guard.key('account-b')
@@ -38,7 +40,7 @@ class GuardTests(unittest.TestCase):
              ('p3','proxy',0,0),('p1','codex_session',0,1),('unknown','proxy',0,1),
              ('p1','proxy',3,1),('p1','proxy',15,1),('p1','proxy',35,1)]:
             self.src.execute("""INSERT INTO proxy_request_logs VALUES(?,'codex',?,?,
-                         'model',100,60,10,20,?)""",(pid,source,self.now-86400*age,semantics))
+                         'model',100,60,10,20,?,'codex_thread',1.5)""",(pid,source,self.now-86400*age,semantics))
         self.src.commit()
 
     @staticmethod
@@ -153,6 +155,103 @@ class GuardTests(unittest.TestCase):
             result=server.dispatch('tools/call',{'name':'guard_save','arguments':{
                 'selected':self.a,'save':dict(guard.DEFAULT,daily=99)}})
             self.assertEqual(result['structuredContent']['accounts'][0]['rule']['daily'],99)
+
+    def test_three_device_budgets(self):
+        # Same official reading for all three devices. Only B crosses a local threshold.
+        for share, amount, expected in [(50,300,60),(30,270,90),(20,100,50)]:
+            with self.subTest(share=share), tempfile.TemporaryDirectory() as home:
+                db=guard.state(Path(home))
+                try:
+                    self.src.execute("UPDATE proxy_request_logs SET total_cost_usd=?", (amount/3,))
+                    self.src.commit()
+                    result=self.quota()
+                    result['rateLimits']['primary']['usedPercent']=67
+                    opts=dict(selected=self.a,save=dict(guard.DEFAULT,share=share,capacity=1000))
+                    data=monitor.snapshot(db,self.path,now=self.now,read=lambda:result,monitor=True,**opts)
+                    self.assertAlmostEqual(data['accounts'][0]['device']['used'],expected)
+                    notify=Mock(return_value=True)
+                    for _ in range(2):
+                        guard.alerts(db,data,notify)
+                    self.assertEqual(notify.call_count,int(share==30))
+                    if share==30:
+                        self.assertEqual(notify.call_args.args[1:],('device',90,85))
+                finally:
+                    db.close()
+
+    def test_window_jitter_and_early_reset(self):
+        opts=dict(selected=self.a,save=dict(guard.DEFAULT,share=25,capacity=20))
+        first=self.snap(read=self.quota,**opts)
+        window=first['accounts'][0]['device']
+        self.assertEqual(window['amount'],4.5)
+        self.now+=120
+        second=self.snap(read=self.quota)
+        self.assertEqual(second['accounts'][0]['device']['reset'],window['reset'])
+        self.now+=120
+        result=self.quota()
+        result['rateLimits']['primary']['resetsAt']=self.now+weekly.WEEK-10
+        changed=self.snap(read=lambda:result)
+        self.assertEqual(changed['accounts'][0]['device']['amount'],0)
+
+    def test_no_cross_account_fallback(self):
+        opts=dict(selected=self.a,save=dict(guard.DEFAULT,share=30,capacity=100))
+        data=self.snap(read=lambda:self.quota('account-b'),**opts)
+        self.assertTrue(all('device' not in a and '_providers' not in a for a in data['accounts']))
+        with self.assertRaises(ValueError):
+            self.read(selected=self.a,save=dict(guard.DEFAULT, share=50))
+        with self.assertRaises(ValueError):
+            self.read(selected=self.a,save=dict(guard.DEFAULT,share=101,capacity=10))
+
+    def test_exclusive_start_excludes_older_samples_and_keeps_share(self):
+        self.snap(read=self.quota,selected=self.a,save=dict(guard.DEFAULT,share=40,capacity=3000))
+        self.now+=180
+        data=self.snap(read=self.quota,begin=True)
+        self.assertEqual(data['accounts'][0]['reference']['started'],self.now)
+        self.assertEqual(data['accounts'][0]['reference']['points'],1)
+        self.assertEqual(data['accounts'][0]['device']['budget'],1200)
+        with self.assertRaises(ValueError):
+            self.snap(read=self.quota,begin=True,selected=self.b)
+
+    def test_early_reset_excludes_old_baseline(self):
+        self.snap(read=self.quota,begin=True)
+        self.now+=180
+        result=self.quota()
+        result['rateLimits']['primary'].update(resetsAt=self.now+weekly.WEEK,usedPercent=0)
+        data=self.snap(read=lambda:result)
+        self.assertEqual(data['accounts'][0]['reference']['points'],1)
+
+    def test_upgrade_preserves_preferences(self):
+        old={k:v for k,v in guard.DEFAULT.items() if k not in ('share','capacity','device')}
+        old['daily']=300
+        with self.db:
+            self.db.execute('INSERT INTO prefs VALUES(?,?)',(self.a,json.dumps(old)))
+        rule=self.read()['accounts'][0]['rule']
+        self.assertEqual((rule['daily'],rule['share']),(300,0))
+
+    def test_calibration_and_missing_cost(self):
+        points=[(self.now+i,self.now+1000+i%4,i//10) for i in range(101)]
+        rows=[(self.now+i,2.) for i in range(101)]
+        self.assertEqual(weekly.summarize(points,rows)['value'],2000)
+        self.assertEqual(weekly.summarize(points[:20],rows)['value'],0)
+        self.assertEqual(weekly.summarize(points,rows+[(self.now+3,0)])['value'],0)
+        divided=[(t,reset+(10000 if i>=50 else 0),v) for i,(t,reset,v) in enumerate(points)]
+        self.assertEqual(weekly.summarize(divided,rows)['value'],0)
+
+    def test_scanner_matches_session_time_and_usage(self):
+        from datetime import datetime
+        folder=self.path / datetime.fromtimestamp(self.now).strftime('%Y/%m/%d')
+        folder.mkdir(parents=True)
+        sid='a'*36
+        record=dict(type='event_msg',timestamp=datetime.fromtimestamp(self.now).isoformat(),
+            payload=dict(type='token_count',info=dict(last_token_usage=dict(input_tokens=100,
+                cached_input_tokens=10,output_tokens=2)),rate_limits=dict(limit_id='codex',
+                primary=dict(window_minutes=10080,resets_at=self.now+100,used_percent=32))))
+        (folder/f'rollout-test-{sid}.jsonl').write_text(json.dumps(record),encoding='utf-8')
+        def read(t=self.now,session=sid,i=100):
+            return weekly.history([(t,'codex_'+session,i,10,2,1)],self.now,self.path)[0]
+        self.assertEqual(read(),[(self.now,self.now+100,32)])
+        self.assertEqual(read(i=99),[])
+        self.assertEqual(read(session='b'*36),[])
+        self.assertEqual(read(t=self.now-30),[])
 
 
 if __name__ == '__main__':

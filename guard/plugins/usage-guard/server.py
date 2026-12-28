@@ -12,13 +12,15 @@ URI = 'ui://usage-guard/usage.html'
 MIME = 'text/html;profile=mcp-app'
 PANEL = (HERE / 'panel.html').read_text(encoding='utf-8')
 RESOURCE = {'uri': URI, 'name': 'Codex Usage Guard', 'mimeType': MIME}
-INFO = {'name': 'usage-guard', 'version': '1.0.0', 'title': 'Codex Usage Guard'}
+INFO = {'name': 'usage-guard', 'version': '1.1.0', 'title': 'Codex Usage Guard'}
 FIELDS = {'selected': {'type': 'string', 'maxLength': 24}, 'days': {'type': 'integer', 'enum':[1,7,30]},
           'force': {'type': 'boolean'}}
 OPTIONS = {'type':'object', 'properties':FIELDS, 'additionalProperties':False}
 LEVELS = dict(type='array', items=dict(type='integer', minimum=1, maximum=100), maxItems=5)
 RULE = dict(type='object', properties=dict(enabled=dict(type='boolean'), daily=dict(type='integer', minimum=0),
-            local=LEVELS, five=LEVELS, week=LEVELS), required=['enabled','daily','local','five','week'],
+            local=LEVELS, five=LEVELS, week=LEVELS, device=LEVELS,
+            share=dict(type='number',minimum=0,maximum=100), capacity=dict(type='number',minimum=0,maximum=10**9)),
+            required=['enabled','daily','local','five','week','share','capacity','device'],
             additionalProperties=False)
 SAVE = dict(type='object', properties={**FIELDS, 'save':RULE}, required=['selected','save'], additionalProperties=False)
 READ_ONLY = {'readOnlyHint': True, 'destructiveHint': False, 'openWorldHint': True, 'idempotentHint': True}
@@ -28,6 +30,11 @@ TOOLS = [dict(name='usage_panel', title='Codex Usage Guard', description='本机
                      'openai/ui': {'entrypoints': [{'type': 'global'}, {'type': 'thread'}]}}),
          dict(name='usage_refresh', title='刷新用量', description='更新本机用量汇总',
               inputSchema=OPTIONS, annotations=READ_ONLY, _meta={'ui': {'visibility': ['app']}}),
+         dict(name='guard_begin', title='从现在起校准', description='以当前账号的官方读数作为新样本起点，保留预算设置',
+              inputSchema=OPTIONS, annotations={**READ_ONLY,'readOnlyHint':False,'idempotentHint':False},
+              _meta={'ui': {'visibility':['app']}}),
+         dict(name='guard_scan', title='校准周容量', description='本地匹配近七天会话用量与 CC Switch 路由记录',
+              inputSchema=OPTIONS, annotations=READ_ONLY, _meta={'ui': {'visibility':['app']}}),
          dict(name='guard_save', title='保存此账号预警设置', description='仅更新本机选定账号的预警阈值和预算',
               inputSchema=SAVE, annotations={**READ_ONLY,'readOnlyHint':False},
               _meta={'ui': {'visibility':['app']}})]
@@ -48,7 +55,7 @@ def dispatch(method, params):
     if method == 'resources/read' and params.get('uri') == URI:
         return {'contents': [dict(uri=URI, mimeType=MIME, text=PANEL, _meta={
             'ui': {'prefersBorder': False, 'csp': {'connectDomains': [], 'resourceDomains': []}}})]}
-    if method == 'tools/call' and params.get('name') in ('usage_panel', 'usage_refresh', 'guard_save'):
+    if method == 'tools/call' and params.get('name') in ('usage_panel', 'usage_refresh', 'guard_save','guard_scan','guard_begin'):
         args = params.get('arguments') or {}
         save = params['name'] == 'guard_save'
         if not isinstance(args, dict) or set(args) - (SAVE if save else OPTIONS)['properties'].keys():
@@ -56,7 +63,7 @@ def dispatch(method, params):
         if save and (not args.get('selected') or not args.get('save')):
             raise ValueError
         with closing(state()) as db:
-            data = snapshot(db, **args)
+            data = snapshot(db, scan=params['name']=='guard_scan',begin=params['name']=='guard_begin', **args)
         return {'content': [], 'structuredContent': data}
     raise LookupError
 

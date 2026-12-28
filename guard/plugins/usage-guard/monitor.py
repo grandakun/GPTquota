@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from guard import CC, HOME, alerts, key, ledger, live, state
+import weekly
 
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -41,7 +42,7 @@ def query():
         timeout = threading.Timer(12, proc.kill)
         timeout.start()
         try:
-            rpc('initialize', {'clientInfo': {'name':'usage_guard','version':'1.0.0'}}, 1)
+            rpc('initialize', {'clientInfo': {'name':'usage_guard','version':'1.1.0'}}, 1)
             rpc('initialized', {})
             return rpc('account/rateLimits/read', {}, 2)
         finally:
@@ -78,8 +79,8 @@ def write(db, idx, value):
         db.execute('INSERT OR REPLACE INTO cache VALUES(?,?)', (idx,json.dumps(value)))
 
 
-def snapshot(db, cc=CC, force=False, read=query, **options):
-    data = ledger(db, cc, **options)
+def snapshot(db, cc=CC, force=False, read=query, scan=False, begin=False, **options):
+    data = ledger(db, cc, internal=True, **options)
     now = data['at']
     beat = cached(db, 2)
     data['watching'] = 0 <= now-beat.get('at',0) < 160
@@ -93,7 +94,7 @@ def snapshot(db, cc=CC, force=False, read=query, **options):
             continue
         quota = cached(db, 1)
         age = now-quota.get('at',0)
-        if (quota.get('id') != active or quota.get('chat') != chat or age<0 or
+        if (begin or quota.get('id') != active or quota.get('chat') != chat or age<0 or
                 age >= (12 if force or quota.get('error') else 90) or
                 any(w['reset']<=now for w in quota.get('windows',[]))):
             quota = dict(id=active, chat=chat, at=now, windows=[])
@@ -107,11 +108,13 @@ def snapshot(db, cc=CC, force=False, read=query, **options):
             write(db, 1, quota)
         account.update(windows=quota['windows'], plan=quota.get('plan',''),
                        quotaAt=quota['at'], unavailable=bool(quota.get('error')))
+    weekly.attach(db,cc,data,monitor=options.get('monitor',False),scan=scan,begin=begin)
     return data
 
 
 def toast(label, kind, used, level):
-    title = {'local':'本机每日预算', 'five':'5 小时额度', 'week':'每周额度'}[kind]
+    title = {'local':'本机每日预算', 'five':'5 小时额度', 'week':'账号每周额度',
+             'device':'本机周份额（估算）'}[kind]
     # Dynamic text is data, never a PowerShell command or XML fragment.
     env = dict(os.environ, GUARD_TEXT=f'{label}  ·  {title}已用 {used:.1f}%（预警线 {level}%）')
     script = r"""
