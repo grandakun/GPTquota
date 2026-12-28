@@ -5,12 +5,32 @@ $root = Join-Path $homeDir 'market'
 $plugin = Join-Path $root 'plugins\usage-guard'
 $market = '.agents\plugins\marketplace.json'
 $startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'Codex Usage Guard.lnk'
-$codex = (Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-if (!$codex) {
-    $pkg = Get-AppxPackage -Name 'OpenAI.Codex*' | Select-Object -First 1
-    if ($pkg) { $codex = Join-Path $pkg.InstallLocation 'app\resources\codex.exe' }
+function Find-CodexCli {
+    # Explorer does not inherit the desktop app's private PATH.
+    if (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) {
+        foreach ($pkg in (Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue)) {
+            if (!$pkg.InstallLocation) { continue }
+            $file = Join-Path $pkg.InstallLocation 'app\resources\codex.exe'
+            if (Test-Path -LiteralPath $file -PathType Leaf) { return $file }
+        }
+    }
+    foreach ($exe in (Get-Command codex.exe -All -CommandType Application -ErrorAction SilentlyContinue)) {
+        if (Test-Path -LiteralPath $exe.Source -PathType Leaf) { return $exe.Source }
+    }
+    # The npm shim is a batch file. Pass the native executable to pythonw.
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+    $target = if ($arch -eq 'arm64') { 'aarch64' } else { 'x86_64' }
+    foreach ($shim in (Get-Command codex.cmd -All -CommandType Application -ErrorAction SilentlyContinue)) {
+        $base = Join-Path (Split-Path -Parent $shim.Source) 'node_modules\@openai\codex'
+        foreach ($dir in @((Join-Path $base "node_modules\@openai\codex-win32-$arch"), $base)) {
+            $file = Join-Path $dir "vendor\$target-pc-windows-msvc\bin\codex.exe"
+            if (Test-Path -LiteralPath $file -PathType Leaf) { return $file }
+        }
+    }
 }
-if (!$codex -or !(Test-Path -LiteralPath $codex)) { throw 'Codex executable not found.' }
+$codex = Find-CodexCli
+if (!$codex) { throw 'Codex CLI not found. Checked OpenAI.Codex, PATH and the npm installation.' }
+Write-Output "Using Codex CLI: $codex"
 if ($StartAtLogin -and $PanelOnly) {throw 'Choose either StartAtLogin or PanelOnly.'}
 if (Test-Path -LiteralPath $root) {
     $previous = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $root $market) | ConvertFrom-Json
